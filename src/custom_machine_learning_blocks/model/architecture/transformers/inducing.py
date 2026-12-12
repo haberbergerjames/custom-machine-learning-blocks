@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from ..blocks.inducing_set import (
+from ..blocks.inducing import (
     InducingSetTopicSelfAttentionBlock, 
     InducingSetPersistentTopicAttentionBlock
 )

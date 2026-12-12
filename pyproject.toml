@@ -7,7 +7,15 @@ authors = [
     { name = "haberbergerjames", email = "haberbergerjames@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "ipykernel>=7.4.0",
+    "ipywidgets>=8.1.9",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pytest>=9.2.0",
+    "seaborn>=0.13.2",
+    "torch>=2.15.0",
+]
 
 [project.scripts]
 custom-machine-learning-blocks = "custom_machine_learning_blocks:main"
