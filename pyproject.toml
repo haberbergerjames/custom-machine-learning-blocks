@@ -12,9 +12,14 @@ dependencies = [
     "ipywidgets>=8.1.9",
     "matplotlib>=3.11.2",
     "numpy>=2.5.5",
+    "perceiver-pytorch>=0.11.0",
+    "polars>=2.2.0",
     "pytest>=9.2.0",
     "seaborn>=0.13.2",
     "torch>=2.15.0",
+    "tqdm>=4.70.1",
+    "umap-learn>=0.6.0",
+    "zarr>=3.4.2",
 ]
 
 [project.scripts]
