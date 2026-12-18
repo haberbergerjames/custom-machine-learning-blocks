@@ -1,142 +1,248 @@
+from dataclasses import dataclass
+
 import torch
-from torch import nn
+import torch.nn as nn
+import torch.nn.functional as F
+
+from ..base.numerical import LearnableRoPE
+
+
+@dataclass
+class SlotAttentionConfig:
+    n_topics: int = 128
+    topic_dim: int = 128
+    input_dim: int = 64
+    hidden_dim: int = 128
+    output_dim: int = 64
+    n_iterations: int = 3
+
+
+def make_projection(input_dim, hidden_dim, output_dim):
+    return nn.Sequential(
+        nn.Linear(input_dim, hidden_dim),
+        nn.GELU(),
+        nn.Linear(hidden_dim, output_dim),
+    )
+
+
 
 class SlotAttention(nn.Module):
 
-    def __init__(
-        self,
-        dim=128,
-        heads=4,
-        n_slots=64,
-        iterations=3,
-        epsilon=1e-8,
-    ):
+    def __init__(self, config: SlotAttentionConfig):
         super().__init__()
 
-        assert dim % heads == 0
+        self.config = config
 
-        self.dim = dim
-        self.heads = heads
-        self.head_dim = dim // heads
-        self.n_slots = n_slots
-        self.iterations = iterations
-        self.epsilon = epsilon
-
-        self.slots = nn.Parameter(
-            torch.randn(1, n_slots, dim) * 0.02
+        self.k_embed = make_projection(
+            config.input_dim,
+            config.hidden_dim,
+            config.topic_dim,
         )
 
-        self.norm_slots = nn.LayerNorm(dim)
-        self.norm_tokens = nn.LayerNorm(dim)
-        self.norm_mlp = nn.LayerNorm(dim)
+        self.q_embed = make_projection(
+            config.topic_dim,
+            config.hidden_dim,
+            config.topic_dim,
+        )
 
-        self.to_q = nn.Linear(dim, dim, bias=False)
-        self.to_k = nn.Linear(dim, dim, bias=False)
-        self.to_v = nn.Linear(dim, dim, bias=False)
+        self.v_embed = make_projection(
+            config.input_dim,
+            config.hidden_dim,
+            config.topic_dim,
+        )
 
-        self.gru = nn.GRUCell(dim, dim)
+        self.gru = nn.GRUCell(
+            config.topic_dim,
+            config.topic_dim,
+        )
+
+        self.norm_input = nn.LayerNorm(config.input_dim)
+        self.norm_slots = nn.LayerNorm(config.topic_dim)
+        self.norm_mlp = nn.LayerNorm(config.topic_dim)
 
         self.mlp = nn.Sequential(
-            nn.Linear(dim, dim * 4),
+            nn.Linear(config.topic_dim, config.hidden_dim),
             nn.GELU(),
-            nn.Linear(dim * 4, dim),
+            nn.Linear(config.hidden_dim, config.topic_dim),
         )
 
-    def forward(self, tokens, slots=None, key_padding_mask=None):
-        """
-        tokens: (B, N, D)
-        key_padding_mask: (B, N), True = masked
+        self.scale = config.topic_dim ** -0.5
 
-        Returns:
-            slots: (B, M, D)
-            attention: (B, M, N)
-        """
+        self.output_projection = nn.Linear(
+            config.topic_dim,
+            config.output_dim,
+        )
 
-        B, N, D = tokens.shape
+    def forward(self, x, slots=None):
 
-        if key_padding_mask is None:
-            valid = torch.ones(
-                B, N, device=tokens.device, dtype=torch.bool
-            )
-        else:
-            valid = ~key_padding_mask
+        batch_size = x.shape[0]
+        config = self.config
 
-        # Initialize persistent slots
+        x = self.norm_input(x)
+
+        k = self.k_embed(x)
+        v = self.v_embed(x)
+
         if slots is None:
-            slots = self.slots.expand(B, -1, -1)
-
-        # Normalize only the key pathway.
-        # Preserve raw token representations for values.
-        k = self.to_k(self.norm_tokens(tokens))
-        v = self.to_v(tokens)
-
-        # Split heads
-        k = k.reshape(
-            B, N, self.heads, self.head_dim
-        ).transpose(1, 2)
-
-        v = v.reshape(
-            B, N, self.heads, self.head_dim
-        ).transpose(1, 2)
-
-        attention = None
-
-        for _ in range(self.iterations):
-
-            # Normalize current slots before query projection
-            q = self.to_q(self.norm_slots(slots))
-
-            q = q.reshape(
-                B, self.n_slots, self.heads, self.head_dim
-            ).transpose(1, 2)
-
-            # Attention scores: (B, H, M, N)
-            scores = torch.matmul(
-                q, k.transpose(-1, -2)
-            ) * (self.head_dim ** -0.5)
-
-            # Mask invalid tokens
-            scores = scores.masked_fill(
-                ~valid[:, None, None, :],
-                -torch.inf,
+            slots = torch.randn(
+                batch_size,
+                config.n_topics,
+                config.topic_dim,
+                device=x.device,
+                dtype=x.dtype,
             )
 
-            # Handle entirely empty samples
-            scores = torch.where(
-                valid[:, None, None, :].any(dim=-1, keepdim=True),
-                scores,
-                torch.zeros_like(scores),
+        # Preserve initial topic representations
+        initial_slots = slots
+
+        for _ in range(config.n_iterations):
+
+            q = self.q_embed(self.norm_slots(slots))
+
+            attention = torch.softmax(
+                torch.bmm(k, q.transpose(1, 2)) * self.scale,
+                dim=-1,
             )
 
-            # Competition between slots for each token
-            attention = scores.softmax(dim=2)
-
-            # Remove masked token assignments
-            attention = attention * valid[:, None, None, :]
-
-            # Normalize assignments across tokens
             attention = attention / (
-                attention.sum(dim=-1, keepdim=True)
-                + self.epsilon
+                attention.sum(dim=1, keepdim=True) + 1e-8
             )
 
-            # Aggregate token information
-            updates = torch.matmul(attention, v)
-
-            # Merge heads
-            updates = updates.transpose(1, 2).reshape(
-                B, self.n_slots, D
+            updates = torch.bmm(
+                attention.transpose(1, 2),
+                v,
             )
 
-            # Recurrently update slots
             slots = self.gru(
-                updates.reshape(-1, D),
-                slots.reshape(-1, D),
-            ).reshape(B, self.n_slots, D)
+                updates.reshape(-1, config.topic_dim),
+                slots.reshape(-1, config.topic_dim),
+            ).reshape(
+                batch_size,
+                config.n_topics,
+                config.topic_dim,
+            )
 
-            # Residual MLP
+            slots = slots + self.mlp(self.norm_mlp(slots))
+
+            # Retain initial topic representations
+            slots = slots + initial_slots
+
+        return self.output_projection(slots)
+
+
+class RoPESlotAttention(nn.Module):
+
+    def __init__(self, config: SlotAttentionConfig):
+        super().__init__()
+
+        self.config = config
+
+        self.rope = LearnableRoPE(config.topic_dim, base=20)
+
+        self.k_embed = make_projection(
+            config.input_dim,
+            config.hidden_dim,
+            config.topic_dim,
+        )
+
+        self.q_embed = make_projection(
+            config.topic_dim,
+            config.hidden_dim,
+            config.topic_dim,
+        )
+
+        self.v_embed = make_projection(
+            config.input_dim,
+            config.hidden_dim,
+            config.topic_dim,
+        )
+
+        self.slot_magnitude = nn.Linear(
+            config.topic_dim,
+            1,
+        )
+
+        self.gru = nn.GRUCell(
+            config.topic_dim,
+            config.topic_dim,
+        )
+
+        self.norm_input = nn.LayerNorm(config.input_dim)
+        self.norm_slots = nn.LayerNorm(config.topic_dim)
+        self.norm_mlp = nn.LayerNorm(config.topic_dim)
+
+        self.mlp = nn.Sequential(
+            nn.Linear(config.topic_dim, config.hidden_dim),
+            nn.GELU(),
+            nn.Linear(config.hidden_dim, config.topic_dim),
+        )
+
+        self.scale = config.topic_dim ** -0.5
+
+        self.output_projection = nn.Linear(
+            config.topic_dim,
+            config.output_dim,
+        )
+
+    def forward(self, x, magnitude, slots=None):
+
+        batch_size = x.shape[0]
+        config = self.config
+
+        x = self.norm_input(x)
+
+        k = self.k_embed(x)
+        v = self.v_embed(x)
+
+        if slots is None:
+            slots = torch.randn(
+                batch_size,
+                config.n_topics,
+                config.topic_dim,
+                device=x.device,
+                dtype=x.dtype,
+            )
+
+        # Preserve initial topic representations
+        initial_slots = slots
+
+        for _ in range(config.n_iterations):
+
+            q = self.q_embed(self.norm_slots(slots))
+
+            q_magnitude = self.slot_magnitude(slots).squeeze(-1)
+
+            q = self.rope(q, q_magnitude)
+            k_rope = self.rope(k, magnitude)
+
+            attention = torch.softmax(
+                torch.bmm(k_rope, q.transpose(1, 2)) * self.scale,
+                dim=-1,
+            )
+
+            attention = attention / (
+                attention.sum(dim=1, keepdim=True) + 1e-8
+            )
+
+            updates = torch.bmm(
+                attention.transpose(1, 2),
+                v,
+            )
+
+            slots = self.gru(
+                updates.reshape(-1, config.topic_dim),
+                slots.reshape(-1, config.topic_dim),
+            ).reshape(
+                batch_size,
+                config.n_topics,
+                config.topic_dim,
+            )
+
             slots = slots + self.mlp(
                 self.norm_mlp(slots)
             )
 
-        return slots, attention
+            # Retain initial topic representations
+            slots = slots + initial_slots
+
+        return self.output_projection(slots)

@@ -100,3 +100,92 @@ class PiecewiseLinearEncoding(nn.Module):
             (1 - alpha.unsqueeze(-1)) * e0
             + alpha.unsqueeze(-1) * e1
         )
+
+
+class LearnableRoPE(nn.Module):
+    def __init__(self, head_dim, base=10000):
+        super().__init__()
+
+        assert head_dim % 2 == 0
+
+        inv_freq = 1.0 / (
+            base ** (
+                torch.arange(0, head_dim, 2).float() / head_dim
+            )
+        )
+
+        self.log_freq = nn.Parameter(inv_freq.log())
+
+    def forward(self, x, magnitude):
+        """
+        x:         [..., seq_len, head_dim]
+        magnitude: [..., seq_len]
+        """
+
+        freq = self.log_freq.exp()
+
+        angles = magnitude.unsqueeze(-1) * freq
+
+        cos = angles.cos()
+        sin = angles.sin()
+
+        x1 = x[..., 0::2]
+        x2 = x[..., 1::2]
+
+        out1 = x1 * cos - x2 * sin
+        out2 = x1 * sin + x2 * cos
+
+        return torch.stack(
+            (out1, out2), dim=-1
+        ).flatten(-2)
+
+
+
+class RoPE(nn.Module):
+    def __init__(
+        self,
+        head_dim: int,
+        base: float = 10000,
+        learnable: bool = False,
+    ):
+        super().__init__()
+
+        assert head_dim % 2 == 0
+
+        inv_freq = base ** (
+            -torch.arange(0, head_dim, 2).float() / head_dim
+        )
+
+        if learnable:
+            self.log_freq = nn.Parameter(inv_freq.log())
+        else:
+            self.register_buffer("inv_freq", inv_freq)
+
+        self.learnable = learnable
+
+    def frequencies(self):
+        if self.learnable:
+            return self.log_freq.exp()
+
+        return self.inv_freq
+
+    def forward(self, x, magnitude):
+        """
+        x:         [..., seq_len, head_dim]
+        magnitude: [..., seq_len]
+        """
+
+        freq = self.frequencies()
+
+        angles = magnitude.unsqueeze(-1) * freq
+
+        cos = angles.cos()
+        sin = angles.sin()
+
+        x1 = x[..., 0::2]
+        x2 = x[..., 1::2]
+
+        out1 = x1 * cos - x2 * sin
+        out2 = x1 * sin + x2 * cos
+
+        return torch.stack((out1, out2), dim=-1).flatten(-2)
